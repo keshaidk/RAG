@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RAG Система</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<div class="container">
+    <div class="header">
+        <h1>RAG СИСТЕМА</h1>
+        <p>загрузите документы и задавайте вопросы</p>
+    </div>
+    <div class="content">
+        <!-- Upload -->
+        <div class="upload-section">
+            <div class="title">загрузить документ <span class="badge">PDF / TXT / MD</span></div>
+            <div class="file-input-wrapper">
+                <input type="file" id="fileInput" accept=".pdf,.txt,.md">
+                <button id="uploadBtn" onclick="uploadFile()">загрузить</button>
+                <button class="clear-btn" onclick="deleteAllDocs()">удалить все</button>
+            </div>
+            <div id="uploadStatus" class="upload-status"></div>
+            <div id="fileInfo" class="file-info"></div>
+        </div>
+
+        <!-- Stats -->
+        <div class="stats">
+            <div class="stat-card"><div class="number" id="chunksCount">0</div><div class="label">части</div></div>
+            <div class="stat-card"><div class="number" id="docsCount">0</div><div class="label">документы</div></div>
+            <div class="stat-card"><div class="number" id="lmStatus">...</div><div class="label">LM Studio</div></div>
+            <div class="stat-card"><div class="number" id="pdfStatus">-</div><div class="label">PDF поддержка</div></div>
+        </div>
+
+        <!-- Query -->
+        <div class="query-section">
+            <div class="query-input-wrapper">
+                <input type="text" id="questionInput" placeholder="задайте вопрос..." onkeypress="if(event.key==='Enter') askQuestion()">
+                <button id="askBtn" onclick="askQuestion()">спросить</button>
+            </div>
+            <div class="examples">
+                <span class="hint">примеры:</span>
+                <button class="example-btn" onclick="setQuestion('О чем этот документ?')">о документе</button>
+                <button class="example-btn" onclick="setQuestion('Какие ключевые темы?')">темы</button>
+                <button class="example-btn" onclick="setQuestion('Что здесь написано?')">содержание</button>
+                <button class="example-btn" onclick="setQuestion('Краткое резюме')">резюме</button>
+            </div>
+        </div>
+
+        <!-- Answer -->
+        <div id="answerSection" class="answer-section">
+            <div class="answer-header">
+                <span class="label">ответ</span>
+                <span id="confidenceBadge" class="confidence high">уверенность</span>
+            </div>
+            <div id="answerText" class="answer-text">ожидание ответа...</div>
+            <div id="sourcesContainer" class="sources">
+                <strong>источники:</strong>
+                <div id="sourcesList"></div>
+            </div>
+            <div id="timeInfo" class="time">0.00с</div>
+        </div>
+
+        <!-- Empty state -->
+        <div id="emptyState" class="empty-state">
+            <div class="icon">[ ]</div>
+            <h3>загрузите документ</h3>
+            <p>загрузите PDF, TXT или MD файл чтобы начать задавать вопросы</p>
+        </div>
+
+        <!-- Error -->
+        <div id="errorMsg" class="error-msg"></div>
+    </div>
+</div>
+
+    <script src="script.js"></script>
+</body>
+</html>

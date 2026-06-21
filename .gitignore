@@ -6,3 +6,4 @@
 __pycache__/
 .env
 docs_metadata.json
+docs_meta.json
