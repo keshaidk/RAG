@@ -1,0 +1,6 @@
+/venv/
+/chroma_db/
+/cache/
+/uploads/
+*.pyc
+__pycache__/

@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RAG Система</title>
+    <style>
+        *{margin:0;padding:0;box-sizing:border-box}
+        body{font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background:#1a1a1a;min-height:100vh;padding:20px;display:flex;justify-content:center;align-items:center}
+        .container{max-width:900px;width:100%;background:#2d2d2d;border-radius:16px;box-shadow:0 20px 60px rgba(0,0,0,0.8);overflow:hidden}
+        .header{background:#1a1a1a;color:#e0e0e0;padding:30px;text-align:center;border-bottom:2px solid #3d3d3d}
+        .header h1{font-size:26px;font-weight:300;letter-spacing:2px;margin-bottom:5px}
+        .header p{opacity:0.6;font-size:13px;letter-spacing:1px}
+        .content{padding:30px}
+        .upload-section{background:#252525;border-radius:10px;padding:20px;margin-bottom:25px;border:2px dashed #3d3d3d;transition:.3s}
+        .upload-section:hover{border-color:#666}
+        .upload-section .title{font-weight:500;margin-bottom:12px;color:#c0c0c0;font-size:14px;letter-spacing:1px}
+        .upload-section .title .badge{background:#3d3d3d;color:#aaa;font-size:10px;padding:2px 12px;border-radius:20px;margin-left:8px}
+        .file-input-wrapper{display:flex;gap:10px;flex-wrap:wrap}
+        .file-input-wrapper input[type="file"]{flex:1;padding:10px;background:#1a1a1a;border:1px solid #3d3d3d;border-radius:6px;color:#e0e0e0;font-size:13px;min-width:200px}
+        .file-input-wrapper input[type="file"]::-webkit-file-upload-button{background:#3d3d3d;color:#e0e0e0;border:none;padding:6px 16px;border-radius:4px;cursor:pointer}
+        .file-input-wrapper button{padding:10px 30px;background:#3d3d3d;color:#e0e0e0;border:none;border-radius:6px;cursor:pointer;font-weight:500;font-size:13px;transition:.3s;letter-spacing:0.5px}
+        .file-input-wrapper button:hover{background:#555}
+        .file-input-wrapper button:disabled{opacity:0.4;cursor:not-allowed}
+        .file-input-wrapper .clear-btn{background:#3d3d3d;padding:10px 20px}
+        .file-input-wrapper .clear-btn:hover{background:#555}
+        .upload-status{margin-top:10px;padding:10px;border-radius:6px;display:none;font-size:13px}
+        .upload-status.success{display:block;background:#1a3a1a;color:#8bc34a;border:1px solid #2a4a2a}
+        .upload-status.error{display:block;background:#3a1a1a;color:#ef5350;border:1px solid #4a2a2a}
+        .upload-status.loading{display:block;background:#2a2a2a;color:#aaa;border:1px solid #3d3d3d}
+        .stats{display:flex;gap:15px;margin-bottom:20px;flex-wrap:wrap}
+        .stat-card{flex:1;min-width:80px;background:#252525;padding:15px;border-radius:8px;text-align:center;border:1px solid #3d3d3d}
+        .stat-card .number{font-size:22px;font-weight:300;color:#e0e0e0}
+        .stat-card .label{font-size:11px;color:#777;margin-top:4px;letter-spacing:0.5px}
+        .query-section{margin-bottom:20px}
+        .query-input-wrapper{display:flex;gap:10px;flex-wrap:wrap}
+        .query-input-wrapper input[type="text"]{flex:1;padding:14px 20px;background:#1a1a1a;border:2px solid #3d3d3d;border-radius:8px;font-size:15px;color:#e0e0e0;min-width:200px;transition:.3s}
+        .query-input-wrapper input[type="text"]:focus{outline:none;border-color:#666;box-shadow:0 0 0 3px rgba(100,100,100,0.2)}
+        .query-input-wrapper input[type="text"]::placeholder{color:#555}
+        .query-input-wrapper button{padding:14px 35px;background:#3d3d3d;color:#e0e0e0;border:none;border-radius:8px;cursor:pointer;font-weight:500;font-size:15px;transition:.3s;letter-spacing:0.5px}
+        .query-input-wrapper button:hover{background:#555}
+        .query-input-wrapper button:disabled{opacity:0.4;cursor:not-allowed}
+        .examples{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap}
+        .examples .example-btn{padding:5px 14px;background:#252525;border:1px solid #3d3d3d;border-radius:20px;cursor:pointer;font-size:12px;transition:.3s;color:#aaa}
+        .examples .example-btn:hover{background:#3d3d3d;color:#e0e0e0}
+        .examples .hint{font-size:12px;color:#555;margin-right:4px}
+        .answer-section{background:#252525;border-radius:10px;padding:20px;min-height:100px;display:none;border:1px solid #3d3d3d}
+        .answer-section.visible{display:block;animation:fadeIn .4s}
+        @keyframes fadeIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+        .answer-section .answer-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;flex-wrap:wrap;gap:10px}
+        .answer-section .answer-header .label{font-weight:500;color:#aaa;font-size:13px;letter-spacing:0.5px}
+        .answer-section .answer-header .confidence{padding:4px 14px;border-radius:20px;font-size:11px;font-weight:500}
+        .confidence.high{background:#1a3a1a;color:#8bc34a}
+        .confidence.medium{background:#3a3a1a;color:#ffd54f}
+        .confidence.low{background:#3a1a1a;color:#ef5350}
+        .answer-section .answer-text{font-size:16px;line-height:1.6;color:#e0e0e0;padding:15px;background:#1a1a1a;border-radius:6px;margin-bottom:15px;border-left:3px solid #555}
+        .answer-section .sources{font-size:12px;color:#777}
+        .answer-section .sources .source-item{padding:8px 12px;background:#1a1a1a;border-radius:4px;margin-top:5px;border-left:2px solid #3d3d3d}
+        .answer-section .sources .source-item .file-name{font-weight:500;color:#aaa}
+        .answer-section .sources .source-item .score{color:#555;font-size:11px;margin-left:8px}
+        .answer-section .sources .source-item .text{font-size:12px;color:#666;margin-top:3px}
+        .answer-section .time{text-align:right;font-size:11px;color:#444;margin-top:10px}
+        .loading-spinner{display:inline-block;width:18px;height:18px;border:2px solid #3d3d3d;border-top:2px solid #aaa;border-radius:50%;animation:spin .8s linear infinite;vertical-align:middle;margin-right:10px}
+        @keyframes spin{0%{transform:rotate(0)}100%{transform:rotate(360deg)}}
+        .empty-state{text-align:center;padding:40px 20px;color:#555}
+        .empty-state .icon{font-size:40px;margin-bottom:10px;opacity:0.3}
+        .empty-state h3{color:#777;font-weight:300;margin-bottom:5px}
+        .empty-state p{font-size:13px;color:#444}
+        @media(max-width:600px){.header h1{font-size:20px}.content{padding:15px}.file-input-wrapper,.query-input-wrapper{flex-direction:column}.file-input-wrapper input[type="file"],.query-input-wrapper input[type="text"]{width:100%}.stats{flex-direction:column}}
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="header">
+        <h1>RAG СИСТЕМА ОТВЕТОВ</h1>
+        <p>загрузите документы и задавайте вопросы</p>
+    </div>
+    <div class="content">
+        <div class="upload-section">
+            <div class="title">загрузить документ <span class="badge">PDF / TXT</span></div>
+            <div class="file-input-wrapper">
+                <input type="file" id="fileInput" accept=".pdf,.txt,.md">
+                <button id="uploadBtn" onclick="uploadFile()">загрузить</button>
+                <button class="clear-btn" onclick="clearAll()">очистить</button>
+            </div>
+            <div id="uploadStatus" class="upload-status"></div>
+        </div>
+        <div class="stats">
+            <div class="stat-card"><div class="number" id="chunksCount">0</div><div class="label">части</div></div>
+            <div class="stat-card"><div class="number" id="filesCount">0</div><div class="label">файлы</div></div>
+            <div class="stat-card"><div class="number" id="lastFile">-</div><div class="label">последний файл</div></div>
+        </div>
+        <div class="query-section">
+            <div class="query-input-wrapper">
+                <input type="text" id="questionInput" placeholder="задайте вопрос..." onkeypress="if(event.key==='Enter') askQuestion()">
+                <button id="askBtn" onclick="askQuestion()">спросить</button>
+            </div>
+            <div class="examples">
+                <span class="hint">примеры:</span>
+                <button class="example-btn" onclick="setQuestion('Какой возраст?')">возраст</button>
+                <button class="example-btn" onclick="setQuestion('Какое образование?')">образование</button>
+                <button class="example-btn" onclick="setQuestion('Какие навыки?')">навыки</button>
+                <button class="example-btn" onclick="setQuestion('Контактные данные?')">контакты</button>
+            </div>
+        </div>
+        <div id="answerSection" class="answer-section">
+            <div class="answer-header">
+                <span class="label">ответ</span>
+                <span id="confidenceBadge" class="confidence high">уверенность: 0%</span>
+            </div>
+            <div id="answerText" class="answer-text">ожидание ответа...</div>
+            <div id="sourcesContainer" class="sources">
+                <strong>источники:</strong>
+                <div id="sourcesList"></div>
+            </div>
+            <div id="timeInfo" class="time">0.00с</div>
+        </div>
+        <div id="emptyState" class="empty-state">
+            <div class="icon">◆</div>
+            <h3>загрузите документ</h3>
+            <p>загрузите PDF или TXT файл чтобы начать задавать вопросы</p>
+        </div>
+    </div>
+</div>
+<script>
+    const API_URL='http://localhost:8000';
+    let isProcessing=false;
+
+    async function uploadFile(){
+        const input=document.getElementById('fileInput'),status=document.getElementById('uploadStatus'),btn=document.getElementById('uploadBtn');
+        if(!input.files||!input.files.length){showStatus('выберите файл','error');return}
+        const file=input.files[0],fd=new FormData();fd.append('file',file);
+        btn.disabled=true;showStatus(`загрузка ${file.name}...`,'loading');
+        try{
+            const r=await fetch(`${API_URL}/upload`,{method:'POST',body:fd});
+            const d=await r.json();
+            if(!r.ok)throw new Error(d.detail||'ошибка загрузки');
+            showStatus(`файл "${file.name}" загружен (${d.chunks} частей)`,'success');
+            document.getElementById('lastFile').textContent=file.name;
+            updateStats();input.value='';
+        }catch(e){showStatus(`ошибка: ${e.message}`,'error')}
+        finally{btn.disabled=false}
+    }
+
+    async function askQuestion(){
+        const input=document.getElementById('questionInput'),btn=document.getElementById('askBtn');
+        const q=input.value.trim();
+        if(!q){alert('введите вопрос');return}
+        if(isProcessing)return;
+        isProcessing=true;btn.disabled=true;
+        const section=document.getElementById('answerSection'),empty=document.getElementById('emptyState');
+        section.classList.add('visible');empty.style.display='none';
+        document.getElementById('answerText').innerHTML='<div class="loading-spinner"></div> поиск...';
+        document.getElementById('sourcesList').innerHTML='';
+        document.getElementById('confidenceBadge').textContent='загрузка...';
+        try{
+            const r=await fetch(`${API_URL}/query`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q})});
+            const d=await r.json();
+            if(!r.ok)throw new Error(d.detail||'ошибка запроса');
+            displayAnswer(d);
+        }catch(e){
+            document.getElementById('answerText').textContent=`ошибка: ${e.message}`;
+            document.getElementById('confidenceBadge').textContent='ошибка';
+        }finally{isProcessing=false;btn.disabled=false}
+    }
+
+    function displayAnswer(d){
+        document.getElementById('answerText').textContent=d.answer;
+        const conf=d.confidence||0;
+        const badge=document.getElementById('confidenceBadge');
+        let level='low',label='низкая';
+        if(conf>0.6){level='high';label='высокая'}
+        else if(conf>0.3){level='medium';label='средняя'}
+        badge.className=`confidence ${level}`;
+        badge.textContent=`уверенность: ${(conf*100).toFixed(0)}% (${label})`;
+        const list=document.getElementById('sourcesList');list.innerHTML='';
+        if(d.sources&&d.sources.length){
+            d.sources.forEach(s=>{
+                const div=document.createElement('div');div.className='source-item';
+                div.innerHTML=`<span class="file-name">${s.file||'неизвестно'}</span><span class="score">| ${(s.score||0*100).toFixed(0)}%</span><div class="text">${s.text||''}</div>`;
+                list.appendChild(div);
+            });
+        }else list.innerHTML='<div style="color:#555;font-size:12px;">нет источников</div>';
+        document.getElementById('timeInfo').textContent=`${(d.time||0).toFixed(2)}с`;
+    }
+
+    async function updateStats(){
+        try{
+            const r=await fetch(`${API_URL}/stats`);
+            const d=await r.json();
+            document.getElementById('chunksCount').textContent=d.total_chunks||0;
+            document.getElementById('filesCount').textContent=d.total_files||0;
+        }catch(e){}
+    }
+
+    async function clearAll(){
+        if(!confirm('очистить все данные?'))return;
+        try{
+            const r=await fetch(`${API_URL}/clear`,{method:'POST'});
+            if(r.ok){
+                document.getElementById('lastFile').textContent='-';
+                document.getElementById('answerSection').classList.remove('visible');
+                document.getElementById('emptyState').style.display='block';
+                updateStats();
+                showStatus('все данные очищены','success');
+            }
+        }catch(e){showStatus(`ошибка очистки: ${e.message}`,'error')}
+    }
+
+    function showStatus(msg,type){
+        const s=document.getElementById('uploadStatus');
+        s.textContent=msg;s.className=`upload-status ${type}`;
+        if(type!=='loading')setTimeout(()=>{s.className='upload-status'},4000);
+    }
+
+    function setQuestion(t){document.getElementById('questionInput').value=t;askQuestion();}
+
+    updateStats();
+    setInterval(updateStats,10000);
+    console.log('RAG фронтенд готов');
+</script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+# Core dependencies / Основные зависимости
+sentence-transformers>=2.2.0
+pypdf>=3.0.0
+chromadb>=0.4.0
+rank-bm25>=0.2.0
+numpy>=1.24.0
+
+# API & Web
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+python-multipart>=0.0.6
+
+# Async & HTTP
+aiohttp>=3.8.0
+
+# Utilities
+tqdm>=4.65.0
+python-dotenv>=1.0.0
+
+# Optional for better performance
+torch>=2.0.0  # for GPU acceleration
