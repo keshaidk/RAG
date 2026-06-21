@@ -5,3 +5,4 @@
 *.pyc
 __pycache__/
 .env
+docs_metadata.json
