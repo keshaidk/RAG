@@ -6,7 +6,7 @@
     <title>RAG Система</title>
     <style>
         *{margin:0;padding:0;box-sizing:border-box}
-        body{font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background:#1a1a1a;min-height:100vh;padding:20px;display:flex;justify-content:center;align-items:center}
+        body{font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background:#1a1a1a;min-height:100vh;padding:20px;display:flex;justify-content:center;align-items:flex-start;padding-top:40px}
         .container{max-width:900px;width:100%;background:#2d2d2d;border-radius:16px;box-shadow:0 20px 60px rgba(0,0,0,0.8);overflow:hidden}
         .header{background:#1a1a1a;color:#e0e0e0;padding:30px;text-align:center;border-bottom:2px solid #3d3d3d}
         .header h1{font-size:26px;font-weight:300;letter-spacing:2px;margin-bottom:5px}
@@ -19,6 +19,7 @@
         .file-input-wrapper{display:flex;gap:10px;flex-wrap:wrap}
         .file-input-wrapper input[type="file"]{flex:1;padding:10px;background:#1a1a1a;border:1px solid #3d3d3d;border-radius:6px;color:#e0e0e0;font-size:13px;min-width:200px}
         .file-input-wrapper input[type="file"]::-webkit-file-upload-button{background:#3d3d3d;color:#e0e0e0;border:none;padding:6px 16px;border-radius:4px;cursor:pointer}
+        .file-input-wrapper input[type="file"]::-webkit-file-upload-button:hover{background:#555}
         .file-input-wrapper button{padding:10px 30px;background:#3d3d3d;color:#e0e0e0;border:none;border-radius:6px;cursor:pointer;font-weight:500;font-size:13px;transition:.3s;letter-spacing:0.5px}
         .file-input-wrapper button:hover{background:#555}
         .file-input-wrapper button:disabled{opacity:0.4;cursor:not-allowed}
@@ -53,12 +54,12 @@
         .confidence.high{background:#1a3a1a;color:#8bc34a}
         .confidence.medium{background:#3a3a1a;color:#ffd54f}
         .confidence.low{background:#3a1a1a;color:#ef5350}
-        .answer-section .answer-text{font-size:16px;line-height:1.6;color:#e0e0e0;padding:15px;background:#1a1a1a;border-radius:6px;margin-bottom:15px;border-left:3px solid #555}
+        .answer-section .answer-text{font-size:16px;line-height:1.6;color:#e0e0e0;padding:15px;background:#1a1a1a;border-radius:6px;margin-bottom:15px;border-left:3px solid #555;white-space:pre-wrap;word-wrap:break-word}
         .answer-section .sources{font-size:12px;color:#777}
         .answer-section .sources .source-item{padding:8px 12px;background:#1a1a1a;border-radius:4px;margin-top:5px;border-left:2px solid #3d3d3d}
         .answer-section .sources .source-item .file-name{font-weight:500;color:#aaa}
         .answer-section .sources .source-item .score{color:#555;font-size:11px;margin-left:8px}
-        .answer-section .sources .source-item .text{font-size:12px;color:#666;margin-top:3px}
+        .answer-section .sources .source-item .text{font-size:12px;color:#666;margin-top:3px;word-wrap:break-word}
         .answer-section .time{text-align:right;font-size:11px;color:#444;margin-top:10px}
         .loading-spinner{display:inline-block;width:18px;height:18px;border:2px solid #3d3d3d;border-top:2px solid #aaa;border-radius:50%;animation:spin .8s linear infinite;vertical-align:middle;margin-right:10px}
         @keyframes spin{0%{transform:rotate(0)}100%{transform:rotate(360deg)}}
@@ -66,30 +67,41 @@
         .empty-state .icon{font-size:40px;margin-bottom:10px;opacity:0.3}
         .empty-state h3{color:#777;font-weight:300;margin-bottom:5px}
         .empty-state p{font-size:13px;color:#444}
+        .error-msg{color:#ef5350;padding:10px;background:#3a1a1a;border-radius:6px;margin-top:10px;display:none}
+        .status-ok{color:#8bc34a}
+        .status-error{color:#ef5350}
+        .file-info{font-size:12px;color:#666;margin-top:5px}
         @media(max-width:600px){.header h1{font-size:20px}.content{padding:15px}.file-input-wrapper,.query-input-wrapper{flex-direction:column}.file-input-wrapper input[type="file"],.query-input-wrapper input[type="text"]{width:100%}.stats{flex-direction:column}}
     </style>
 </head>
 <body>
 <div class="container">
     <div class="header">
-        <h1>RAG СИСТЕМА ОТВЕТОВ</h1>
+        <h1>RAG СИСТЕМА</h1>
         <p>загрузите документы и задавайте вопросы</p>
     </div>
     <div class="content">
+        <!-- Upload -->
         <div class="upload-section">
-            <div class="title">загрузить документ <span class="badge">PDF / TXT</span></div>
+            <div class="title">загрузить документ <span class="badge">PDF / TXT / MD</span></div>
             <div class="file-input-wrapper">
                 <input type="file" id="fileInput" accept=".pdf,.txt,.md">
                 <button id="uploadBtn" onclick="uploadFile()">загрузить</button>
-                <button class="clear-btn" onclick="clearAll()">очистить</button>
+                <button class="clear-btn" onclick="deleteAllDocs()">удалить все</button>
             </div>
             <div id="uploadStatus" class="upload-status"></div>
+            <div id="fileInfo" class="file-info"></div>
         </div>
+
+        <!-- Stats -->
         <div class="stats">
             <div class="stat-card"><div class="number" id="chunksCount">0</div><div class="label">части</div></div>
-            <div class="stat-card"><div class="number" id="filesCount">0</div><div class="label">файлы</div></div>
-            <div class="stat-card"><div class="number" id="lastFile">-</div><div class="label">последний файл</div></div>
+            <div class="stat-card"><div class="number" id="docsCount">0</div><div class="label">документы</div></div>
+            <div class="stat-card"><div class="number" id="lmStatus">...</div><div class="label">LM Studio</div></div>
+            <div class="stat-card"><div class="number" id="pdfStatus">-</div><div class="label">PDF поддержка</div></div>
         </div>
+
+        <!-- Query -->
         <div class="query-section">
             <div class="query-input-wrapper">
                 <input type="text" id="questionInput" placeholder="задайте вопрос..." onkeypress="if(event.key==='Enter') askQuestion()">
@@ -97,16 +109,18 @@
             </div>
             <div class="examples">
                 <span class="hint">примеры:</span>
-                <button class="example-btn" onclick="setQuestion('Какой возраст?')">возраст</button>
-                <button class="example-btn" onclick="setQuestion('Какое образование?')">образование</button>
-                <button class="example-btn" onclick="setQuestion('Какие навыки?')">навыки</button>
-                <button class="example-btn" onclick="setQuestion('Контактные данные?')">контакты</button>
+                <button class="example-btn" onclick="setQuestion('О чем этот документ?')">о документе</button>
+                <button class="example-btn" onclick="setQuestion('Какие ключевые темы?')">темы</button>
+                <button class="example-btn" onclick="setQuestion('Что здесь написано?')">содержание</button>
+                <button class="example-btn" onclick="setQuestion('Краткое резюме')">резюме</button>
             </div>
         </div>
+
+        <!-- Answer -->
         <div id="answerSection" class="answer-section">
             <div class="answer-header">
                 <span class="label">ответ</span>
-                <span id="confidenceBadge" class="confidence high">уверенность: 0%</span>
+                <span id="confidenceBadge" class="confidence high">уверенность</span>
             </div>
             <div id="answerText" class="answer-text">ожидание ответа...</div>
             <div id="sourcesContainer" class="sources">
@@ -115,109 +129,314 @@
             </div>
             <div id="timeInfo" class="time">0.00с</div>
         </div>
+
+        <!-- Empty state -->
         <div id="emptyState" class="empty-state">
-            <div class="icon">◆</div>
+            <div class="icon">[ ]</div>
             <h3>загрузите документ</h3>
-            <p>загрузите PDF или TXT файл чтобы начать задавать вопросы</p>
+            <p>загрузите PDF, TXT или MD файл чтобы начать задавать вопросы</p>
         </div>
+
+        <!-- Error -->
+        <div id="errorMsg" class="error-msg"></div>
     </div>
 </div>
+
 <script>
-    const API_URL='http://localhost:8000';
-    let isProcessing=false;
+    const API_URL = 'http://localhost:8000';
+    let isProcessing = false;
 
-    async function uploadFile(){
-        const input=document.getElementById('fileInput'),status=document.getElementById('uploadStatus'),btn=document.getElementById('uploadBtn');
-        if(!input.files||!input.files.length){showStatus('выберите файл','error');return}
-        const file=input.files[0],fd=new FormData();fd.append('file',file);
-        btn.disabled=true;showStatus(`загрузка ${file.name}...`,'loading');
-        try{
-            const r=await fetch(`${API_URL}/upload`,{method:'POST',body:fd});
-            const d=await r.json();
-            if(!r.ok)throw new Error(d.detail||'ошибка загрузки');
-            showStatus(`файл "${file.name}" загружен (${d.chunks} частей)`,'success');
-            document.getElementById('lastFile').textContent=file.name;
-            updateStats();input.value='';
-        }catch(e){showStatus(`ошибка: ${e.message}`,'error')}
-        finally{btn.disabled=false}
-    }
-
-    async function askQuestion(){
-        const input=document.getElementById('questionInput'),btn=document.getElementById('askBtn');
-        const q=input.value.trim();
-        if(!q){alert('введите вопрос');return}
-        if(isProcessing)return;
-        isProcessing=true;btn.disabled=true;
-        const section=document.getElementById('answerSection'),empty=document.getElementById('emptyState');
-        section.classList.add('visible');empty.style.display='none';
-        document.getElementById('answerText').innerHTML='<div class="loading-spinner"></div> поиск...';
-        document.getElementById('sourcesList').innerHTML='';
-        document.getElementById('confidenceBadge').textContent='загрузка...';
-        try{
-            const r=await fetch(`${API_URL}/query`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q})});
-            const d=await r.json();
-            if(!r.ok)throw new Error(d.detail||'ошибка запроса');
-            displayAnswer(d);
-        }catch(e){
-            document.getElementById('answerText').textContent=`ошибка: ${e.message}`;
-            document.getElementById('confidenceBadge').textContent='ошибка';
-        }finally{isProcessing=false;btn.disabled=false}
-    }
-
-    function displayAnswer(d){
-        document.getElementById('answerText').textContent=d.answer;
-        const conf=d.confidence||0;
-        const badge=document.getElementById('confidenceBadge');
-        let level='low',label='низкая';
-        if(conf>0.6){level='high';label='высокая'}
-        else if(conf>0.3){level='medium';label='средняя'}
-        badge.className=`confidence ${level}`;
-        badge.textContent=`уверенность: ${(conf*100).toFixed(0)}% (${label})`;
-        const list=document.getElementById('sourcesList');list.innerHTML='';
-        if(d.sources&&d.sources.length){
-            d.sources.forEach(s=>{
-                const div=document.createElement('div');div.className='source-item';
-                div.innerHTML=`<span class="file-name">${s.file||'неизвестно'}</span><span class="score">| ${(s.score||0*100).toFixed(0)}%</span><div class="text">${s.text||''}</div>`;
-                list.appendChild(div);
+    // ─────────────────────────────────────────────
+    // Upload
+    // ─────────────────────────────────────────────
+    async function uploadFile() {
+        const input = document.getElementById('fileInput');
+        const status = document.getElementById('uploadStatus');
+        const btn = document.getElementById('uploadBtn');
+        const fileInfo = document.getElementById('fileInfo');
+        
+        if (!input || !input.files || !input.files.length) {
+            showStatus('выберите файл', 'error');
+            return;
+        }
+        
+        const file = input.files[0];
+        const fd = new FormData();
+        fd.append('file', file);
+        
+        btn.disabled = true;
+        showStatus('загрузка ' + file.name + '...', 'loading');
+        if (fileInfo) fileInfo.textContent = '';
+        
+        try {
+            const r = await fetch(API_URL + '/ingest/file', {
+                method: 'POST',
+                body: fd
             });
-        }else list.innerHTML='<div style="color:#555;font-size:12px;">нет источников</div>';
-        document.getElementById('timeInfo').textContent=`${(d.time||0).toFixed(2)}с`;
-    }
-
-    async function updateStats(){
-        try{
-            const r=await fetch(`${API_URL}/stats`);
-            const d=await r.json();
-            document.getElementById('chunksCount').textContent=d.total_chunks||0;
-            document.getElementById('filesCount').textContent=d.total_files||0;
-        }catch(e){}
-    }
-
-    async function clearAll(){
-        if(!confirm('очистить все данные?'))return;
-        try{
-            const r=await fetch(`${API_URL}/clear`,{method:'POST'});
-            if(r.ok){
-                document.getElementById('lastFile').textContent='-';
-                document.getElementById('answerSection').classList.remove('visible');
-                document.getElementById('emptyState').style.display='block';
-                updateStats();
-                showStatus('все данные очищены','success');
+            
+            if (!r.ok) {
+                const errorText = await r.text();
+                throw new Error(errorText || 'ошибка загрузки');
             }
-        }catch(e){showStatus(`ошибка очистки: ${e.message}`,'error')}
+            
+            const d = await r.json();
+            
+            let fileType = d.file_type || 'unknown';
+            let typeLabel = fileType.toUpperCase().replace('.', '');
+            
+            showStatus('файл "' + file.name + '" загружен (' + typeLabel + ', ' + (d.chunks_added || 0) + ' частей)', 'success');
+            if (fileInfo) {
+                fileInfo.textContent = 'Размер: ' + (file.size / 1024).toFixed(1) + ' KB | Текст: ' + (d.text_length || 0) + ' символов';
+            }
+            input.value = '';
+            await updateStats();
+        } catch(e) {
+            showStatus('ошибка: ' + e.message, 'error');
+        } finally {
+            btn.disabled = false;
+        }
     }
 
-    function showStatus(msg,type){
-        const s=document.getElementById('uploadStatus');
-        s.textContent=msg;s.className=`upload-status ${type}`;
-        if(type!=='loading')setTimeout(()=>{s.className='upload-status'},4000);
+    // ─────────────────────────────────────────────
+    // Ask Question
+    // ─────────────────────────────────────────────
+    async function askQuestion() {
+        const input = document.getElementById('questionInput');
+        const btn = document.getElementById('askBtn');
+        
+        if (!input) return;
+        const q = input.value.trim();
+        if (!q) {
+            alert('введите вопрос');
+            return;
+        }
+        if (isProcessing) return;
+        
+        isProcessing = true;
+        btn.disabled = true;
+        
+        const section = document.getElementById('answerSection');
+        const empty = document.getElementById('emptyState');
+        if (section) section.classList.add('visible');
+        if (empty) empty.style.display = 'none';
+        
+        const answerText = document.getElementById('answerText');
+        const sourcesList = document.getElementById('sourcesList');
+        const confidenceBadge = document.getElementById('confidenceBadge');
+        const errorMsg = document.getElementById('errorMsg');
+        
+        if (answerText) answerText.innerHTML = '<div class="loading-spinner"></div> поиск в документах...';
+        if (sourcesList) sourcesList.innerHTML = '';
+        if (confidenceBadge) confidenceBadge.textContent = 'загрузка...';
+        if (errorMsg) errorMsg.style.display = 'none';
+        
+        try {
+            const startTime = performance.now();
+            
+            const r = await fetch(API_URL + '/query', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ question: q, top_k: 5 })
+            });
+            
+            if (!r.ok) {
+                const errorText = await r.text();
+                throw new Error(errorText || 'ошибка запроса');
+            }
+            
+            const d = await r.json();
+            const elapsed = (performance.now() - startTime) / 1000;
+            
+            displayAnswer(d, elapsed);
+        } catch(e) {
+            if (answerText) answerText.textContent = 'ошибка: ' + e.message;
+            if (confidenceBadge) confidenceBadge.textContent = 'ошибка';
+            showError(e.message);
+        } finally {
+            isProcessing = false;
+            if (btn) btn.disabled = false;
+        }
     }
 
-    function setQuestion(t){document.getElementById('questionInput').value=t;askQuestion();}
+    // ─────────────────────────────────────────────
+    // Display Answer
+    // ─────────────────────────────────────────────
+    function displayAnswer(d, elapsed) {
+        const answerText = document.getElementById('answerText');
+        const sourcesList = document.getElementById('sourcesList');
+        const confidenceBadge = document.getElementById('confidenceBadge');
+        const timeInfo = document.getElementById('timeInfo');
+        
+        if (answerText) {
+            answerText.textContent = d.answer || 'нет ответа';
+        }
+        
+        // Confidence
+        let avgScore = 0;
+        if (d.sources && d.sources.length) {
+            avgScore = d.sources.reduce(function(sum, s) { return sum + (s.score || 0); }, 0) / d.sources.length;
+        }
+        
+        if (confidenceBadge) {
+            let level = 'low', label = 'низкая';
+            if (avgScore > 0.7) { level = 'high'; label = 'высокая'; }
+            else if (avgScore > 0.4) { level = 'medium'; label = 'средняя'; }
+            
+            confidenceBadge.className = 'confidence ' + level;
+            confidenceBadge.textContent = 'уверенность: ' + (avgScore * 100).toFixed(0) + '% (' + label + ')';
+        }
+        
+        // Sources
+        if (sourcesList) {
+            sourcesList.innerHTML = '';
+            if (d.sources && d.sources.length) {
+                d.sources.forEach(function(s) {
+                    const div = document.createElement('div');
+                    div.className = 'source-item';
+                    const sourceText = s.excerpt || s.text || '';
+                    div.innerHTML = '<span class="file-name">' + (s.id || 'источник') + '</span><span class="score">| ' + (s.score * 100).toFixed(0) + '%</span><div class="text">' + sourceText.substring(0, 200) + (sourceText.length > 200 ? '...' : '') + '</div>';
+                    sourcesList.appendChild(div);
+                });
+            } else {
+                sourcesList.innerHTML = '<div style="color:#555;font-size:12px;">нет источников</div>';
+            }
+        }
+        
+        if (timeInfo) {
+            timeInfo.textContent = (elapsed || 0).toFixed(2) + 'с';
+        }
+    }
 
-    updateStats();
-    setInterval(updateStats,10000);
-    console.log('RAG фронтенд готов');
+    // ─────────────────────────────────────────────
+    // Stats
+    // ─────────────────────────────────────────────
+    async function updateStats() {
+        try {
+            const r = await fetch(API_URL + '/health');
+            if (!r.ok) return;
+            
+            const d = await r.json();
+            
+            const chunksEl = document.getElementById('chunksCount');
+            const docsEl = document.getElementById('docsCount');
+            const lmEl = document.getElementById('lmStatus');
+            const pdfEl = document.getElementById('pdfStatus');
+            
+            if (chunksEl) chunksEl.textContent = d.chroma_docs || 0;
+            if (docsEl) docsEl.textContent = d.bm25_chunks || 0;
+            
+            if (lmEl) {
+                const status = d.lmstudio || 'unavailable';
+                lmEl.textContent = status === 'connected' ? '+' : 'x';
+                lmEl.style.color = status === 'connected' ? '#8bc34a' : '#ef5350';
+            }
+            
+            if (pdfEl) {
+                pdfEl.textContent = d.pdf_support ? '+' : 'x';
+                pdfEl.style.color = d.pdf_support ? '#8bc34a' : '#ef5350';
+            }
+        } catch(e) {
+            console.log('Stats update failed:', e);
+        }
+    }
+
+    // ─────────────────────────────────────────────
+    // Delete All Documents
+    // ─────────────────────────────────────────────
+    async function deleteAllDocs() {
+        if (!confirm('удалить все документы?')) return;
+        
+        try {
+            const listR = await fetch(API_URL + '/documents');
+            if (!listR.ok) throw new Error('не удалось получить список');
+            
+            const list = await listR.json();
+            let deleted = 0;
+            
+            if (list.documents && list.documents.length) {
+                for (let i = 0; i < list.documents.length; i++) {
+                    const docId = list.documents[i];
+                    try {
+                        await fetch(API_URL + '/documents', {
+                            method: 'DELETE',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ doc_id: docId })
+                        });
+                        deleted++;
+                    } catch(e) {
+                        console.log('Failed to delete ' + docId + ':', e);
+                    }
+                }
+            }
+            
+            showStatus('удалено ' + deleted + ' документов', 'success');
+            
+            const section = document.getElementById('answerSection');
+            if (section) section.classList.remove('visible');
+            
+            const empty = document.getElementById('emptyState');
+            if (empty) empty.style.display = 'block';
+            
+            const fileInfo = document.getElementById('fileInfo');
+            if (fileInfo) fileInfo.textContent = '';
+            
+            await updateStats();
+        } catch(e) {
+            showStatus('ошибка: ' + e.message, 'error');
+        }
+    }
+
+    // ─────────────────────────────────────────────
+    // Utilities
+    // ─────────────────────────────────────────────
+    function showStatus(msg, type) {
+        const s = document.getElementById('uploadStatus');
+        if (!s) return;
+        s.textContent = msg;
+        s.className = 'upload-status ' + type;
+        if (type !== 'loading') {
+            setTimeout(function() { s.className = 'upload-status'; }, 5000);
+        }
+    }
+
+    function showError(msg) {
+        const el = document.getElementById('errorMsg');
+        if (!el) return;
+        el.textContent = 'x ' + msg;
+        el.style.display = 'block';
+        setTimeout(function() { el.style.display = 'none'; }, 5000);
+    }
+
+    function setQuestion(t) {
+        const input = document.getElementById('questionInput');
+        if (input) {
+            input.value = t;
+            askQuestion();
+        }
+    }
+
+    // ─────────────────────────────────────────────
+    // Init
+    // ─────────────────────────────────────────────
+    document.addEventListener('DOMContentLoaded', function() {
+        console.log('RAG фронтенд загружен');
+        updateStats();
+        setInterval(updateStats, 10000);
+        
+        // Проверка подключения к серверу
+        fetch(API_URL + '/health')
+            .then(function(r) { return r.json(); })
+            .then(function(d) {
+                console.log('Сервер доступен:', d);
+                if (d.pdf_support) {
+                    document.querySelector('.badge').textContent = 'PDF / TXT / MD';
+                }
+            })
+            .catch(function(e) {
+                console.error('Сервер недоступен:', e);
+                showError('Не удалось подключиться к серверу. Убедитесь что бекенд запущен.');
+            });
+    });
 </script>
 </body>
 </html>

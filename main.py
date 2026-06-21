@@ -1,631 +1,380 @@
 """
-RAG System with FastAPI + ChromaDB + Reranker
-Улучшенная версия с более точными ответами
+RAG System v4.0 — with LM Studio (Qwen3) support
+Hybrid retrieval: ChromaDB (semantic) + BM25 (keyword) + CrossEncoder reranker
+Full LLM generation via LM Studio OpenAI-compatible API
 """
 
 import os
-import re
 import json
-import shutil
-import traceback
+import time
+import hashlib
+import logging
 from pathlib import Path
-from dataclasses import dataclass
-from typing import List, Tuple, Dict, Any, Optional
-from datetime import datetime
+from typing import Optional
+import io
 
-import numpy as np
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-import uvicorn
-
-from sentence_transformers import SentenceTransformer, CrossEncoder
-from pypdf import PdfReader
 import chromadb
-from chromadb.config import Settings
+import httpx
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+from sentence_transformers import SentenceTransformer, CrossEncoder
 from rank_bm25 import BM25Okapi
-from tqdm import tqdm
 
-# =========================== CONFIGURATION ===========================
+# ─────────────────────────────────────────────
+# Logging (определяем ДО использования)
+# ─────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("rag")
 
-@dataclass
-class RAGConfig:
-    db_path: Path = Path("chroma_db")
-    upload_dir: Path = Path("uploads")
-    
-    # Используем легкую и быструю модель для русского
-    embedding_model: str = 'sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'  # 384 dims, 500MB
-    reranker_model: str = 'cross-encoder/ms-marco-MiniLM-L-6-v2'  # Для переранжирования
-    
-    chunk_size: int = 150  # Еще меньше для точности
-    chunk_overlap: int = 30
-    top_k: int = 10  # Больше кандидатов
-    rerank_top_k: int = 3  # Сколько оставить после переранжирования
-    
-    min_answer_length: int = 5
-    max_answer_length: int = 250
-    bm25_weight: float = 0.2
-    semantic_weight: float = 0.8
-    similarity_threshold: float = 0.1
+# ─────────────────────────────────────────────
+# PDF support - проверяем после определения logger
+# ─────────────────────────────────────────────
+PDF_SUPPORT = False
+try:
+    import PyPDF2
+    PDF_SUPPORT = True
+    logger.info("PyPDF2 loaded successfully")
+except ImportError:
+    try:
+        from pypdf import PdfReader
+        PDF_SUPPORT = True
+        logger.info("pypdf loaded successfully")
+    except ImportError:
+        logger.warning("No PDF library found. Install: pip install PyPDF2")
 
-config = RAGConfig()
-config.upload_dir.mkdir(exist_ok=True)
+# ─────────────────────────────────────────────
+# Config (можно переопределить через env)
+# ─────────────────────────────────────────────
+LMSTUDIO_BASE_URL = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1")
+LMSTUDIO_MODEL = os.getenv("LMSTUDIO_MODEL", "local-model")
 
+EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+RERANK_MODEL = os.getenv("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
 
-# =========================== DOCUMENT PROCESSOR ===========================
+CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "300"))
+CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "50"))
+TOP_K_RETRIEVE = int(os.getenv("TOP_K_RETRIEVE", "5"))
+TOP_K_RERANK = int(os.getenv("TOP_K_RERANK", "2"))
+CHROMA_PATH = os.getenv("CHROMA_PATH", "./chroma_db")
+DOCS_META = os.getenv("DOCS_META", "./docs_meta.json")
 
-class DocumentProcessor:
-    """Поддержка PDF, TXT, MD, DOCX"""
-    
-    @staticmethod
-    def process_pdf(file_path: Path) -> str:
-        try:
-            reader = PdfReader(file_path)
-            text = []
-            for page in reader.pages:
-                page_text = page.extract_text()
-                if page_text:
-                    # Убираем лишние пробелы, сохраняя структуру
-                    page_text = re.sub(r'\s+', ' ', page_text)
-                    text.append(page_text)
-            return '\n'.join(text)
-        except Exception as e:
-            raise Exception(f"PDF processing error: {e}")
-    
-    @staticmethod
-    def process_txt(file_path: Path) -> str:
-        encodings = ['utf-8', 'cp1251', 'windows-1251', 'koi8-r']
-        for encoding in encodings:
-            try:
-                with open(file_path, 'r', encoding=encoding) as f:
-                    return f.read()
-            except UnicodeDecodeError:
-                continue
-        raise UnicodeDecodeError(f"Could not read {file_path} with any encoding")
-    
-    @staticmethod
-    def process_docx(file_path: Path) -> str:
-        try:
-            from docx import Document
-            doc = Document(file_path)
-            return '\n'.join([para.text for para in doc.paragraphs])
-        except ImportError:
-            raise ImportError("python-docx not installed")
-    
-    @staticmethod
-    def process_file(file_path: Path) -> str:
-        suffix = file_path.suffix.lower()
-        if suffix == '.pdf':
-            return DocumentProcessor.process_pdf(file_path)
-        elif suffix in ['.txt', '.md']:
-            return DocumentProcessor.process_txt(file_path)
-        elif suffix == '.docx':
-            return DocumentProcessor.process_docx(file_path)
+# ─────────────────────────────────────────────
+# Models (загружаются один раз при старте)
+# ─────────────────────────────────────────────
+logger.info("Loading embedding model…")
+embedder = SentenceTransformer(EMBED_MODEL)
+
+logger.info("Loading reranker model…")
+reranker = CrossEncoder(RERANK_MODEL)
+
+# ─────────────────────────────────────────────
+# ChromaDB
+# ─────────────────────────────────────────────
+chroma_client = chromadb.PersistentClient(path=CHROMA_PATH)
+collection = chroma_client.get_or_create_collection(
+    name="documents",
+    metadata={"hnsw:space": "cosine"},
+)
+
+# ─────────────────────────────────────────────
+# BM25 — персистентное хранение через JSON
+# ─────────────────────────────────────────────
+class BM25Store:
+    """Хранит корпус для BM25 и пересоздаёт индекс при изменениях."""
+
+    def __init__(self, meta_path: str):
+        self.meta_path = Path(meta_path)
+        self._corpus: list[str] = []
+        self._ids: list[str] = []
+        self._bm25: Optional[BM25Okapi] = None
+        self._load()
+
+    def _load(self):
+        if self.meta_path.exists():
+            data = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            self._corpus = data.get("corpus", [])
+            self._ids = data.get("ids", [])
+            self._rebuild()
+            logger.info(f"BM25 store loaded: {len(self._corpus)} chunks")
+
+    def _save(self):
+        self.meta_path.write_text(
+            json.dumps({"corpus": self._corpus, "ids": self._ids}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def _rebuild(self):
+        if self._corpus:
+            tokenized = [t.lower().split() for t in self._corpus]
+            self._bm25 = BM25Okapi(tokenized)
+
+    def add(self, texts: list[str], ids: list[str]):
+        self._corpus.extend(texts)
+        self._ids.extend(ids)
+        self._rebuild()
+        self._save()
+
+    def remove_by_doc(self, doc_id: str):
+        before = len(self._corpus)
+        pairs = [(t, i) for t, i in zip(self._corpus, self._ids)
+                 if not i.startswith(f"{doc_id}__")]
+        if pairs:
+            self._corpus, self._ids = zip(*pairs)
+            self._corpus, self._ids = list(self._corpus), list(self._ids)
         else:
-            raise ValueError(f"Unsupported file type: {suffix}")
-    
-    @staticmethod
-    def chunk_text(text: str, chunk_size: int = 150, overlap: int = 30) -> List[str]:
-        """Улучшенная нарезка с сохранением смысла"""
-        if not text or len(text) < 10:
+            self._corpus, self._ids = [], []
+        self._rebuild()
+        self._save()
+        logger.info(f"BM25: removed {before - len(self._corpus)} chunks for doc '{doc_id}'")
+
+    def search(self, query: str, top_k: int) -> list[tuple[str, float]]:
+        if not self._bm25 or not self._corpus:
             return []
-        
-        # Разбиваем на предложения
-        sentences = re.split(r'(?<=[.!?])\s+', text)
-        
-        chunks = []
-        current_chunk = []
-        current_length = 0
-        
-        for sentence in sentences:
-            sentence = sentence.strip()
-            if not sentence:
-                continue
-            
-            sentence_len = len(sentence)
-            
-            # Очень длинное предложение - разбиваем по запятым
-            if sentence_len > chunk_size:
-                parts = re.split(r'(?<=[,;])\s+', sentence)
-                for part in parts:
-                    part = part.strip()
-                    if not part:
-                        continue
-                    if len(part) > chunk_size:
-                        # Если всё ещё длинное - режем по словам
-                        words = part.split()
-                        for i in range(0, len(words), 10):
-                            chunk_part = ' '.join(words[i:i+10])
-                            if chunk_part:
-                                chunks.append(chunk_part)
-                    else:
-                        if current_length + len(part) > chunk_size and current_chunk:
-                            chunks.append(' '.join(current_chunk))
-                            current_chunk = [part]
-                            current_length = len(part)
-                        else:
-                            current_chunk.append(part)
-                            current_length += len(part)
-                continue
-            
-            if current_length + sentence_len > chunk_size and current_chunk:
-                chunks.append(' '.join(current_chunk))
-                # Перекрытие - последние 2 предложения или 30 символов
-                overlap_text = ' '.join(current_chunk[-2:]) if len(current_chunk) > 1 else current_chunk[-1]
-                if len(overlap_text) > 30:
-                    overlap_text = overlap_text[-30:]
-                current_chunk = [overlap_text] if overlap_text else []
-                current_length = len(overlap_text) if overlap_text else 0
-            
-            current_chunk.append(sentence)
-            current_length += sentence_len
-        
-        if current_chunk:
-            chunks.append(' '.join(current_chunk))
-        
-        # Убираем слишком короткие чанки
-        chunks = [c for c in chunks if len(c) > 20]
-        
-        return chunks
+        tokens = query.lower().split()
+        scores = self._bm25.get_scores(tokens)
+        ranked = sorted(
+            zip(self._ids, scores), key=lambda x: x[1], reverse=True
+        )[:top_k]
+        return [(cid, score) for cid, score in ranked if score > 0]
 
 
-# =========================== HYBRID RETRIEVER ===========================
+bm25_store = BM25Store(DOCS_META)
 
-class HybridRetriever:
-    """Hybrid search: ChromaDB (semantic) + BM25 (keyword) + Reranker"""
+# ─────────────────────────────────────────────
+# Chunker
+# ─────────────────────────────────────────────
+def chunk_text(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
+    chunks, start = [], 0
+    while start < len(text):
+        end = start + size
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        start += size - overlap
+    return chunks
+
+# ─────────────────────────────────────────────
+# PDF processing
+# ─────────────────────────────────────────────
+def extract_text_from_pdf(file_bytes: bytes) -> str:
+    """Извлекает текст из PDF файла с поддержкой разных библиотек."""
+    if not PDF_SUPPORT:
+        raise Exception("PDF support not installed. Run: pip install PyPDF2")
     
-    def __init__(self, config: RAGConfig):
-        self.config = config
-        print(f"Loading embedding model: {config.embedding_model}")
-        self.model = SentenceTransformer(config.embedding_model)
-        
-        # Загружаем reranker для точного ранжирования
-        print(f"Loading reranker: {config.reranker_model}")
+    try:
+        # Пробуем PyPDF2
         try:
-            self.reranker = CrossEncoder(config.reranker_model)
-        except Exception as e:
-            print(f"Warning: Could not load reranker: {e}")
-            self.reranker = None
+            pdf_reader = PyPDF2.PdfReader(io.BytesIO(file_bytes))
+        except (NameError, AttributeError):
+            # Пробуем pypdf
+            from pypdf import PdfReader
+            pdf_reader = PdfReader(io.BytesIO(file_bytes))
         
-        test_emb = self.model.encode(["test"])
-        self.embedding_dim = len(test_emb[0])
-        print(f"Embedding dimension: {self.embedding_dim}")
+        text = ""
+        total_pages = len(pdf_reader.pages)
         
-        # Очищаем старую базу при несовпадении размерности
-        self._check_and_clean_db()
+        if total_pages == 0:
+            raise Exception("PDF has no pages")
         
-        self.chroma_client = chromadb.PersistentClient(
-            path=str(config.db_path),
-            settings=Settings(anonymized_telemetry=False)
-        )
-        
-        self.collection = self.chroma_client.get_or_create_collection(
-            name="documents",
-            metadata={"hnsw:space": "cosine"}
-        )
-        
-        self.bm25_corpus = []
-        self.bm25_metadata = []
-        self.bm25_index = None
-    
-    def _check_and_clean_db(self):
-        """Проверяем и очищаем базу если размерность не совпадает"""
-        try:
-            client = chromadb.PersistentClient(
-                path=str(self.config.db_path),
-                settings=Settings(anonymized_telemetry=False)
-            )
-            
+        for page_num, page in enumerate(pdf_reader.pages, 1):
             try:
-                collection = client.get_collection("documents")
-                if collection.count() > 0:
-                    results = collection.get(limit=1)
-                    if results and results['embeddings']:
-                        existing_dim = len(results['embeddings'][0])
-                        if existing_dim != self.embedding_dim:
-                            print(f"⚠️ Dimension mismatch: existing={existing_dim}, new={self.embedding_dim}")
-                            print("🗑️ Deleting old database...")
-                            shutil.rmtree(self.config.db_path, ignore_errors=True)
-                            print("✅ Old database deleted")
-            except Exception:
-                pass
-        except Exception as e:
-            print(f"Note: {e}")
-    
-    def add_documents(self, file_name: str, chunks: List[str]):
-        if not chunks:
-            print(f"Warning: No chunks for {file_name}")
-            return
-        
-        print(f"Generating embeddings for {len(chunks)} chunks...")
-        try:
-            embeddings = self.model.encode(
-                chunks, 
-                normalize_embeddings=True,
-                show_progress_bar=True
-            )
-        except Exception as e:
-            print(f"Error generating embeddings: {e}")
-            raise
-        
-        ids = [f"{file_name}_{i}" for i in range(len(chunks))]
-        metadatas = [{"file": file_name, "chunk_index": i} for i in range(len(chunks))]
-        
-        try:
-            self.collection.add(
-                embeddings=embeddings.tolist(),
-                documents=chunks,
-                metadatas=metadatas,
-                ids=ids
-            )
-        except Exception as e:
-            print(f"Error adding to ChromaDB: {e}")
-            raise
-        
-        tokenized_chunks = [self._tokenize(chunk) for chunk in chunks]
-        self.bm25_corpus.extend(tokenized_chunks)
-        self.bm25_metadata.extend([{"file": file_name, "chunk_index": i, "text": chunk} 
-                                   for i, chunk in enumerate(chunks)])
-        
-        if self.bm25_corpus:
-            self.bm25_index = BM25Okapi(self.bm25_corpus)
-        
-        print(f"✅ Successfully added {len(chunks)} chunks from {file_name}")
-    
-    def _tokenize(self, text: str) -> List[str]:
-        text = text.lower()
-        text = re.sub(r'[^\w\s]', ' ', text)
-        return text.split()
-    
-    def search(self, query: str, k: int = 10) -> List[Tuple[str, float, Dict]]:
-        try:
-            query_embedding = self.model.encode([query], normalize_embeddings=True)[0]
-        except Exception as e:
-            print(f"Error encoding query: {e}")
-            return []
-        
-        # 1. Semantic search
-        try:
-            semantic_results = self.collection.query(
-                query_embeddings=[query_embedding.tolist()],
-                n_results=k * 2
-            )
-        except Exception as e:
-            print(f"Error querying ChromaDB: {e}")
-            return []
-        
-        semantic_scores = {}
-        if semantic_results['ids'] and semantic_results['ids'][0]:
-            for doc, score, meta in zip(
-                semantic_results['documents'][0],
-                semantic_results['distances'][0],
-                semantic_results['metadatas'][0]
-            ):
-                similarity = 1 - score
-                key = f"{meta['file']}_{meta['chunk_index']}"
-                semantic_scores[key] = {
-                    'text': doc,
-                    'similarity': similarity,
-                    'metadata': meta
-                }
-        
-        # 2. Keyword search
-        keyword_scores = {}
-        if self.bm25_index:
-            tokenized_query = self._tokenize(query)
-            scores = self.bm25_index.get_scores(tokenized_query)
-            
-            if scores.max() > 0:
-                scores = scores / scores.max()
-            
-            for idx, (score, meta) in enumerate(zip(scores, self.bm25_metadata)):
-                key = f"{meta['file']}_{meta['chunk_index']}"
-                if score > 0:
-                    keyword_scores[key] = {
-                        'text': meta['text'],
-                        'similarity': float(score),
-                        'metadata': meta
-                    }
-        
-        # 3. Combine scores
-        combined_results = []
-        all_keys = set(semantic_scores.keys()) | set(keyword_scores.keys())
-        
-        for key in all_keys:
-            sem = semantic_scores.get(key, {})
-            kw = keyword_scores.get(key, {})
-            
-            sem_score = sem.get('similarity', 0)
-            kw_score = kw.get('similarity', 0)
-            
-            combined_score = (
-                self.config.semantic_weight * sem_score +
-                self.config.bm25_weight * kw_score
-            )
-            
-            if combined_score > self.config.similarity_threshold:
-                text = sem.get('text') or kw.get('text')
-                metadata = sem.get('metadata') or kw.get('metadata')
-                combined_results.append((text, combined_score, metadata))
-        
-        combined_results.sort(key=lambda x: x[1], reverse=True)
-        
-        # 4. Rerank top results
-        if self.reranker and len(combined_results) > 1:
-            try:
-                pairs = [[query, text] for text, _, _ in combined_results[:10]]
-                scores = self.reranker.predict(pairs)
-                
-                # Пересортировать по новым оценкам
-                reranked = []
-                for i, (text, _, meta) in enumerate(combined_results[:10]):
-                    reranked.append((text, float(scores[i]), meta))
-                reranked.sort(key=lambda x: x[1], reverse=True)
-                return reranked[:self.config.rerank_top_k]
+                page_text = page.extract_text()
+                if page_text and page_text.strip():
+                    text += page_text + "\n"
+                    logger.debug(f"Extracted {len(page_text)} chars from page {page_num}/{total_pages}")
             except Exception as e:
-                print(f"Rerank error: {e}")
+                logger.warning(f"Failed to extract text from page {page_num}: {e}")
+                continue
         
-        return combined_results[:self.config.rerank_top_k]
-    
-    def clear(self):
-        try:
-            if self.collection.count() > 0:
-                self.collection.delete(ids=self.collection.get()['ids'])
-        except Exception as e:
-            print(f"Error clearing ChromaDB: {e}")
-        self.bm25_corpus.clear()
-        self.bm25_metadata.clear()
-        self.bm25_index = None
-    
-    def get_stats(self) -> Dict:
-        try:
-            count = self.collection.count()
-            unique_files = len(set(m['file'] for m in self.collection.get()['metadatas'])) if count > 0 else 0
-            return {
-                'total_chunks': count, 
-                'total_files': unique_files,
-                'embedding_dim': self.embedding_dim
-            }
-        except Exception as e:
-            return {'total_chunks': 0, 'total_files': 0, 'embedding_dim': 0}
+        if not text.strip():
+            raise Exception("No text could be extracted from PDF - it might be scanned or empty")
+        
+        logger.info(f"Extracted {len(text)} characters from {total_pages} pages")
+        return text.strip()
+        
+    except Exception as e:
+        logger.error(f"PDF extraction error: {e}")
+        raise HTTPException(400, f"Failed to parse PDF: {str(e)}")
 
+# ─────────────────────────────────────────────
+# Document ingestion
+# ─────────────────────────────────────────────
+def ingest_document(doc_id: str, text: str, metadata: dict | None = None) -> int:
+    metadata = metadata or {}
+    chunks = chunk_text(text)
+    if not chunks:
+        return 0
 
-# =========================== ANSWER EXTRACTOR ===========================
+    ids = [f"{doc_id}__{i}" for i in range(len(chunks))]
+    embeddings = embedder.encode(chunks, show_progress_bar=False).tolist()
+    metas = [{**metadata, "doc_id": doc_id, "chunk_index": i} for i in range(len(chunks))]
 
-class AnswerExtractor:
-    """Улучшенный экстрактор ответов с поддержкой разных типов вопросов"""
-    
-    def __init__(self, config: RAGConfig):
-        self.config = config
-        self.stopwords = {
-            'what', 'when', 'where', 'which', 'who', 'whom', 'whose', 'why', 'how',
-            'is', 'are', 'was', 'were', 'do', 'does', 'did', 'has', 'have', 'had',
-            'will', 'would', 'could', 'should', 'may', 'might', 'must', 'the', 'a',
-            'an', 'of', 'to', 'for', 'with', 'on', 'at', 'from', 'by', 'in', 'as',
-            'какой', 'какая', 'какое', 'какие', 'кто', 'что', 'где', 'когда', 'почему',
-            'зачем', 'как', 'сколько', 'это', 'то', 'эти', 'те', 'свой', 'своя',
-            'указан', 'указана', 'указано', 'написано', 'сказано'
+    collection.upsert(ids=ids, embeddings=embeddings, documents=chunks, metadatas=metas)
+
+    bm25_store.remove_by_doc(doc_id)
+    bm25_store.add(chunks, ids)
+
+    logger.info(f"Ingested doc '{doc_id}': {len(chunks)} chunks")
+    return len(chunks)
+
+def delete_document(doc_id: str):
+    results = collection.get(where={"doc_id": doc_id})
+    if results["ids"]:
+        collection.delete(ids=results["ids"])
+    bm25_store.remove_by_doc(doc_id)
+    logger.info(f"Deleted doc '{doc_id}'")
+
+# ─────────────────────────────────────────────
+# Hybrid retrieval + reranking
+# ─────────────────────────────────────────────
+def retrieve(query: str, top_k_retrieve: int = TOP_K_RETRIEVE, top_k_final: int = TOP_K_RERANK) -> list[dict]:
+    # Semantic
+    query_emb = embedder.encode([query]).tolist()
+    sem_results = collection.query(
+        query_embeddings=query_emb,
+        n_results=min(top_k_retrieve, collection.count() or 1),
+        include=["documents", "metadatas", "distances"],
+    )
+    sem_ids = sem_results["ids"][0]
+    sem_docs = sem_results["documents"][0]
+
+    # BM25
+    bm25_hits = bm25_store.search(query, top_k_retrieve)
+    bm25_map = {cid: score for cid, score in bm25_hits}
+
+    # RRF fusion
+    rrf_k = 60
+    sem_rank = {cid: rank for rank, cid in enumerate(sem_ids, 1)}
+    bm25_rank = {cid: rank for rank, (cid, _) in enumerate(bm25_hits, 1)}
+
+    all_ids = set(sem_ids) | set(bm25_map.keys())
+    rrf_scores = {}
+    for cid in all_ids:
+        s = 0.0
+        if cid in sem_rank:
+            s += 1.0 / (rrf_k + sem_rank[cid])
+        if cid in bm25_rank:
+            s += 1.0 / (rrf_k + bm25_rank[cid])
+        rrf_scores[cid] = s
+
+    candidates = sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)[:top_k_retrieve]
+
+    id_to_doc = {cid: doc for cid, doc in zip(sem_ids, sem_docs)}
+    bm25_only_ids = [cid for cid, _ in candidates if cid not in id_to_doc]
+    if bm25_only_ids:
+        extra = collection.get(ids=bm25_only_ids, include=["documents", "metadatas"])
+        for cid, doc in zip(extra["ids"], extra["documents"]):
+            id_to_doc[cid] = doc
+
+    candidate_docs = [(cid, id_to_doc.get(cid, "")) for cid, _ in candidates if id_to_doc.get(cid)]
+
+    if not candidate_docs:
+        return []
+
+    # CrossEncoder reranking
+    pairs = [[query, doc] for _, doc in candidate_docs]
+    rerank_scores = reranker.predict(pairs)
+
+    ranked = sorted(
+        zip([cid for cid, _ in candidate_docs],
+            [doc for _, doc in candidate_docs],
+            rerank_scores),
+        key=lambda x: x[2], reverse=True,
+    )[:top_k_final]
+
+    final_ids = [cid for cid, _, _ in ranked]
+    meta_res = collection.get(ids=final_ids, include=["metadatas"])
+    id_to_meta = {cid: m for cid, m in zip(meta_res["ids"], meta_res["metadatas"])}
+
+    return [
+        {
+            "id": cid,
+            "text": doc,
+            "score": float(score),
+            "metadata": id_to_meta.get(cid, {}),
         }
-        
-        # Паттерны для разных типов ответов
-        self.patterns = {
-            'age': re.compile(r'(\d{1,3})\s*(?:лет|год|года)'),
-            'phone': re.compile(r'\+?[\d\s\-\(\)]{10,}'),
-            'email': re.compile(r'[\w\.-]+@[\w\.-]+\.\w+'),
-            'year': re.compile(r'\b(19|20)\d{2}\b'),
-            'date': re.compile(r'\d{1,2}\s+(?:янв|фев|мар|апр|май|июн|июл|авг|сен|окт|ноя|дек)'),
-        }
-    
-    def extract(self, question: str, chunks: List[Tuple]) -> Tuple[str, float, Dict]:
-        if not chunks:
-            return "Информация не найдена.", 0.0, {}
-        
-        # Определяем тип вопроса
-        question_lower = question.lower()
-        question_words = set(re.findall(r'\b[a-zа-я0-9]+\b', question_lower))
-        important_words = [w for w in question_words if w not in self.stopwords and len(w) > 1]
-        
-        if not important_words:
-            return self._get_best_sentence(chunks[0][0], chunks[0][1], chunks[0][2])
-        
-        scored = []
-        for text, score, meta in chunks:
-            # Извлекаем предложения из чанка
-            sentences = re.split(r'[.!?;:]+', text)
-            
-            for sentence in sentences:
-                sentence = sentence.strip()
-                if len(sentence) < self.config.min_answer_length:
-                    continue
-                
-                sentence_lower = sentence.lower()
-                sentence_words = set(re.findall(r'\b[a-zа-я0-9]+\b', sentence_lower))
-                
-                # Количество совпадающих слов
-                matches = len(question_words.intersection(sentence_words))
-                if matches == 0:
-                    continue
-                
-                # Плотность совпадений
-                word_density = matches / len(sentence_words) if sentence_words else 0
-                word_coverage = matches / len(important_words) if important_words else 0
-                
-                # Базовая релевантность
-                relevance = (word_density * 1.5 + word_coverage * 1.5) * score
-                
-                # Буст для разных типов информации
-                # Числа (возраст, даты)
-                if re.search(r'\d+', sentence):
-                    relevance *= 1.4
-                
-                # Контакты (email, телефон)
-                if re.search(r'[\w\.-]+@[\w\.-]+', sentence) or re.search(r'\+?\d[\d\s\-\(\)]{7,}', sentence):
-                    relevance *= 2.0
-                
-                # Короткие точные ответы
-                word_count = len(sentence.split())
-                if 3 <= word_count <= 15:
-                    relevance *= 1.5
-                
-                # Проверяем, содержит ли предложение полный ответ
-                if self._is_complete_answer(question_lower, sentence_lower):
-                    relevance *= 1.8
-                
-                scored.append((sentence, relevance, meta, matches, word_count))
-        
-        scored.sort(key=lambda x: x[1], reverse=True)
-        
-        if scored:
-            best = scored[0]
-            answer = self._clean_answer(best[0], question)
-            
-            # Если есть несколько хороших предложений, объединяем
-            if len(scored) >= 2 and scored[1][1] > best[1] * 0.6:
-                combined = best[0]
-                for sent, rel, meta, matches, wc in scored[1:3]:
-                    if len(combined) + len(sent) < self.config.max_answer_length:
-                        if sent not in combined:
-                            combined += ". " + sent
-                if len(combined) > len(best[0]):
-                    answer = self._clean_answer(combined, question)
-            
-            return answer[:self.config.max_answer_length], min(0.95, best[1] / 1.5), best[2]
-        
-        return self._fallback(question, chunks)
-    
-    def _is_complete_answer(self, question: str, sentence: str) -> bool:
-        """Проверяет, содержит ли предложение полный ответ на вопрос"""
-        # Если в вопросе есть ключевое слово, и оно есть в предложении
-        question_keywords = question.split()
-        for kw in question_keywords:
-            if len(kw) > 3 and kw in sentence:
-                return True
-        
-        # Проверяем наличие числовых данных
-        if re.search(r'\d+', sentence) and any(w in question for w in ['сколько', 'возраст', 'год', 'дата']):
-            return True
-        
-        # Проверяем наличие контактов
-        if (re.search(r'@', sentence) or re.search(r'\+?\d', sentence)) and any(w in question for w in ['контакт', 'телефон', 'email', 'почта']):
-            return True
-        
-        return False
-    
-    def _get_best_sentence(self, text: str, score: float, meta: Dict) -> Tuple[str, float, Dict]:
-        sentences = [s.strip() for s in re.split(r'[.!?;:]+', text) 
-                    if len(s.strip()) > self.config.min_answer_length]
-        if sentences:
-            # Приоритет предложениям с числами или контактами
-            for sent in sentences:
-                if re.search(r'\d+', sent) or re.search(r'@', sent) or re.search(r'\+?\d', sent):
-                    return sent[:self.config.max_answer_length], score, meta
-            return sentences[0][:self.config.max_answer_length], score, meta
-        return text[:self.config.max_answer_length], score, meta
-    
-    def _clean_answer(self, answer: str, question: str) -> str:
-        prefixes = [
-            'the answer is', 'answer:', 'it is', 'they are', 'this is',
-            'это', 'ответ:', 'ответ', 'следует',
-            'в резюме указано', 'указано', 'написано'
-        ]
-        for prefix in prefixes:
-            if answer.lower().startswith(prefix):
-                answer = answer[len(prefix):].strip()
-                break
-        
-        # Убираем лишние символы
-        answer = re.sub(r'^[.!?;:,\s]+', '', answer)
-        answer = re.sub(r'[.!?;:]+$', '', answer)
-        
-        # Делаем первую букву заглавной
-        return answer[0].upper() + answer[1:] if answer else answer
-    
-    def _fallback(self, question: str, chunks: List[Tuple]) -> Tuple[str, float, Dict]:
-        question_words = set(re.findall(r'\b[a-zа-я0-9]+\b', question.lower()))
-        best = max(chunks, key=lambda x: len(question_words.intersection(
-            set(re.findall(r'\b[a-zа-я0-9]+\b', x[0].lower())))))
-        return self._get_best_sentence(best[0], 0.3, best[2])
+        for cid, doc, score in ranked
+    ]
 
+# ─────────────────────────────────────────────
+# LM Studio client
+# ─────────────────────────────────────────────
+def build_prompt(query: str, context_chunks: list[dict]) -> list[dict]:
+    context = "\n\n".join(
+        f"[Источник {i+1}] {c['text']}" for i, c in enumerate(context_chunks)
+    )
+    system = (
+        "Ты — точный ассистент. Отвечай строго на основе предоставленного контекста. "
+        "Если ответа в контексте нет — так и скажи. "
+        "Не придумывай факты. Отвечай на том же языке, на котором задан вопрос."
+    )
+    user = f"Контекст:\n{context}\n\n---\nВопрос: {query}"
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
 
-# =========================== RAG SYSTEM ===========================
-
-class RAGSystem:
-    def __init__(self):
-        self.config = config
-        self.retriever = HybridRetriever(self.config)
-        self.extractor = AnswerExtractor(self.config)
+async def ask_lmstudio(messages: list[dict], stream: bool = False):
+    payload = {
+        "messages": messages,
+        "temperature": 0.7,
+        "max_tokens": 1024,
+        "stream": stream,
+    }
     
-    def load_document(self, file_path: Path) -> Dict:
-        try:
-            print(f"Processing file: {file_path}")
-            text = DocumentProcessor.process_file(file_path)
-            print(f"Extracted {len(text)} characters")
-            
-            if len(text) < 10:
-                return {'success': False, 'error': 'Text is too short'}
-            
-            chunks = DocumentProcessor.chunk_text(
-                text,
-                self.config.chunk_size,
-                self.config.chunk_overlap
-            )
-            
-            print(f"Created {len(chunks)} chunks")
-            
-            if not chunks:
-                return {'success': False, 'error': 'No chunks created'}
-            
-            self.retriever.add_documents(file_path.name, chunks)
-            
-            return {
-                'success': True,
-                'file_name': file_path.name,
-                'chunks': len(chunks),
-                'characters': len(text)
-            }
-        except Exception as e:
-            print(f"Error: {e}")
-            traceback.print_exc()
-            return {'success': False, 'error': str(e)}
+    # Добавляем model если она указана
+    if LMSTUDIO_MODEL and LMSTUDIO_MODEL != "local-model":
+        payload["model"] = LMSTUDIO_MODEL
     
-    def query(self, question: str) -> Dict[str, Any]:
-        start = datetime.now()
-        results = self.retriever.search(question, k=self.config.top_k)
-        
-        if not results:
-            return {
-                'answer': "Информация не найдена.",
-                'confidence': 0.0,
-                'sources': [],
-                'time': (datetime.now() - start).total_seconds()
-            }
-        
-        answer, confidence, meta = self.extractor.extract(question, results)
-        
-        return {
-            'answer': answer,
-            'confidence': confidence,
-            'sources': [
-                {
-                    'file': r[2].get('file', 'unknown'),
-                    'text': r[0][:200] + "..." if len(r[0]) > 200 else r[0],
-                    'score': r[1]
-                }
-                for r in results[:3]
-            ],
-            'time': (datetime.now() - start).total_seconds()
-        }
+    url = f"{LMSTUDIO_BASE_URL}/chat/completions"
     
-    def clear(self):
-        self.retriever.clear()
-    
-    def stats(self) -> Dict:
-        return self.retriever.get_stats()
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        if stream:
+            async with client.stream("POST", url, json=payload) as resp:
+                if resp.status_code != 200:
+                    error_text = await resp.aread()
+                    logger.error(f"LM Studio error: {resp.status_code} - {error_text.decode()}")
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if line.startswith("data: "):
+                        data = line[6:]
+                        if data.strip() == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data)
+                            delta = chunk["choices"][0]["delta"].get("content", "")
+                            if delta:
+                                yield delta
+                        except json.JSONDecodeError:
+                            pass
+        else:
+            resp = await client.post(url, json=payload)
+            
+            if resp.status_code == 400:
+                logger.warning("Retrying without 'model' parameter")
+                if "model" in payload:
+                    del payload["model"]
+                resp = await client.post(url, json=payload)
+            
+            if resp.status_code != 200:
+                logger.error(f"LM Studio error: {resp.status_code} - {resp.text}")
+            resp.raise_for_status()
+            data = resp.json()
+            yield data["choices"][0]["message"]["content"]
 
-
-# =========================== FASTAPI BACKEND ===========================
-
-app = FastAPI(title="RAG System API", version="3.0")
+# ─────────────────────────────────────────────
+# FastAPI
+# ─────────────────────────────────────────────
+app = FastAPI(
+    title="RAG System v4.0",
+    description="Hybrid RAG with LM Studio (Qwen3) — ChromaDB + BM25 + CrossEncoder",
+    version="4.0.0",
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -635,182 +384,172 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-rag = RAGSystem()
-
+# ── Схемы ─────────────────────────────────────
+class IngestTextRequest(BaseModel):
+    doc_id: str
+    text: str
+    metadata: dict = {}
 
 class QueryRequest(BaseModel):
     question: str
+    top_k: int = TOP_K_RERANK
+    stream: bool = False
 
+class DeleteRequest(BaseModel):
+    doc_id: str
 
-@app.get("/")
-async def root():
-    stats = rag.stats()
+# ── Endpoints ─────────────────────────────────
+@app.get("/health")
+async def health():
+    lm_ok = False
+    try:
+        async with httpx.AsyncClient(timeout=5) as c:
+            r = await c.get(f"{LMSTUDIO_BASE_URL}/models")
+            lm_ok = r.status_code == 200
+    except Exception:
+        pass
     return {
-        "message": "RAG System API v3.0",
-        "model": config.embedding_model,
-        "embedding_dim": stats.get('embedding_dim', 0),
-        "chunk_size": config.chunk_size,
-        "file_support": ["PDF", "TXT", "MD", "DOCX"]
+        "status": "ok",
+        "chroma_docs": collection.count(),
+        "bm25_chunks": len(bm25_store._corpus),
+        "lmstudio": "connected" if lm_ok else "unavailable",
+        "lmstudio_url": LMSTUDIO_BASE_URL,
+        "lmstudio_model": LMSTUDIO_MODEL,
+        "pdf_support": PDF_SUPPORT,
     }
 
+@app.post("/ingest/text")
+async def ingest_text(req: IngestTextRequest):
+    n = ingest_document(req.doc_id, req.text, req.metadata)
+    return {"doc_id": req.doc_id, "chunks_added": n}
 
-@app.post("/upload")
-async def upload_file(file: UploadFile = File(...)):
-    try:
-        allowed = ['.pdf', '.txt', '.md', '.docx']
-        ext = Path(file.filename).suffix.lower()
-        if ext not in allowed:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unsupported file type: {', '.join(allowed)}"
-            )
-        
-        file_path = config.upload_dir / file.filename
-        content = await file.read()
-        
-        if not content:
-            raise HTTPException(status_code=400, detail="Empty file")
-        
-        with open(file_path, "wb") as buffer:
-            buffer.write(content)
-        
-        print(f"File saved: {file_path}, size: {len(content)} bytes")
-        
-        result = rag.load_document(file_path)
-        
-        if not result['success']:
-            raise HTTPException(status_code=400, detail=result['error'])
-        
-        return {
-            "message": f"File '{file.filename}' uploaded successfully",
-            "file": file.filename,
-            "chunks": result['chunks'],
-            "characters": result['characters']
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"Upload error: {e}")
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+@app.post("/ingest/file")
+async def ingest_file(file: UploadFile = File(...)):
+    content = await file.read()
+    file_ext = Path(file.filename).suffix.lower()
+    
+    logger.info(f"Processing file: {file.filename} ({file_ext})")
+    
+    # Извлекаем текст в зависимости от типа файла
+    if file_ext == ".pdf":
+        if not PDF_SUPPORT:
+            raise HTTPException(400, "PDF support not installed. Run: pip install PyPDF2")
+        try:
+            text = extract_text_from_pdf(content)
+        except Exception as e:
+            raise HTTPException(400, f"PDF processing error: {str(e)}")
+    elif file_ext in [".txt", ".md"]:
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            text = content.decode("latin-1")
+    else:
+        raise HTTPException(400, f"Unsupported file type: {file_ext}. Use .pdf, .txt, .md")
+    
+    if not text or len(text.strip()) < 10:
+        raise HTTPException(400, "File contains no extractable text or is too short")
+    
+    doc_id = f"{Path(file.filename).stem}_{hashlib.md5(content).hexdigest()[:8]}"
+    n = ingest_document(doc_id, text, {"filename": file.filename, "file_type": file_ext})
+    
+    return {
+        "doc_id": doc_id,
+        "filename": file.filename,
+        "chunks_added": n,
+        "file_type": file_ext,
+        "text_length": len(text)
+    }
 
+@app.delete("/documents")
+async def delete_doc(req: DeleteRequest):
+    delete_document(req.doc_id)
+    return {"deleted": req.doc_id}
+
+@app.get("/documents")
+async def list_documents():
+    all_meta = collection.get(include=["metadatas"])["metadatas"]
+    doc_ids = sorted({m.get("doc_id", "unknown") for m in all_meta})
+    return {"documents": doc_ids, "total": len(doc_ids)}
 
 @app.post("/query")
-async def query(request: QueryRequest):
-    try:
-        if not request.question:
-            raise HTTPException(status_code=400, detail="Question cannot be empty")
-        return rag.query(request.question)
-    except Exception as e:
-        print(f"Query error: {e}")
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+async def query(req: QueryRequest):
+    if req.stream:
+        raise HTTPException(400, "Для стриминга используй /query/stream")
 
+    chunks = retrieve(req.question, top_k_final=req.top_k)
+    if not chunks:
+        return {
+            "answer": "В базе знаний нет релевантных документов.",
+            "sources": [],
+        }
 
-@app.get("/stats")
-async def get_stats():
-    try:
-        return rag.stats()
-    except Exception as e:
-        return {'total_chunks': 0, 'total_files': 0, 'embedding_dim': 0}
+    messages = build_prompt(req.question, chunks)
 
+    answer = ""
+    async for token in ask_lmstudio(messages, stream=False):
+        answer += token
 
-@app.post("/clear")
-async def clear():
-    try:
-        rag.clear()
-        return {"message": "All data cleared"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    return {
+        "answer": answer,
+        "sources": [
+            {
+                "id": c["id"],
+                "score": round(c["score"], 4),
+                "metadata": c["metadata"],
+                "excerpt": c["text"][:300] + ("…" if len(c["text"]) > 300 else ""),
+            }
+            for c in chunks
+        ],
+    }
 
+@app.post("/query/stream")
+async def query_stream(req: QueryRequest):
+    chunks = retrieve(req.question, top_k_final=req.top_k)
 
-# =========================== CLI ===========================
+    sources_json = json.dumps(
+        [
+            {
+                "id": c["id"],
+                "score": round(c["score"], 4),
+                "metadata": c["metadata"],
+                "excerpt": c["text"][:300],
+            }
+            for c in chunks
+        ],
+        ensure_ascii=False,
+    )
 
-def cli_mode():
-    print("\n" + "="*70)
-    print("RAG SYSTEM v3.0 - HYBRID SEARCH + RERANKER".center(70))
-    print(f"Model: {config.embedding_model}".center(70))
-    print("="*70)
-    print("Commands: /help, /stats, /upload <file>, /clear, /exit")
-    print("="*70 + "\n")
-    
-    while True:
-        try:
-            cmd = input("> ").strip()
-            
-            if cmd.lower() in ['/exit', 'exit', 'quit']:
-                print("\nGoodbye!")
-                break
-            
-            elif cmd.lower() == '/help':
-                print("\nCommands: /help, /stats, /upload <file>, /clear, /exit")
-                print("\nOr just type your question\n")
-                continue
-            
-            elif cmd.lower() == '/stats':
-                stats = rag.stats()
-                print(f"\nStatistics:")
-                print(f"  Total chunks: {stats['total_chunks']}")
-                print(f"  Total files: {stats['total_files']}")
-                print(f"  Embedding dim: {stats.get('embedding_dim', 0)}\n")
-                continue
-            
-            elif cmd.lower().startswith('/upload '):
-                file_name = cmd[8:].strip()
-                file_path = Path(file_name)
-                if not file_path.exists():
-                    print(f"File not found: {file_name}\n")
-                    continue
-                
-                print(f"Uploading {file_name}...")
-                result = rag.load_document(file_path)
-                if result['success']:
-                    print(f"✓ Uploaded! Chunks: {result['chunks']}\n")
-                else:
-                    print(f"✗ Error: {result['error']}\n")
-                continue
-            
-            elif cmd.lower() == '/clear':
-                rag.clear()
-                print("All data cleared!\n")
-                continue
-            
-            elif not cmd:
-                continue
-            
-            result = rag.query(cmd)
-            print(f"\nAnswer: {result['answer']}")
-            print(f"Confidence: {result['confidence']:.3f}")
-            print(f"Time: {result['time']:.2f}s")
-            if result['sources']:
-                print(f"Source: {result['sources'][0]['file']}")
-            print()
-            
-        except KeyboardInterrupt:
-            print("\nGoodbye!")
-            break
-        except Exception as e:
-            print(f"\nError: {e}\n")
+    async def event_stream():
+        yield f"data: {json.dumps({'type': 'sources', 'data': json.loads(sources_json)})}\n\n"
 
+        if not chunks:
+            yield f"data: {json.dumps({'type': 'token', 'data': 'Нет релевантных документов.'})}\n\n"
+            yield "data: [DONE]\n\n"
+            return
 
-def main():
-    import sys
-    if len(sys.argv) > 1 and sys.argv[1] == '--api':
-        print("="*70)
-        print("RAG API SERVER v3.0".center(70))
-        print("="*70)
-        print(f"Model: {config.embedding_model}")
-        print(f"Chunk size: {config.chunk_size}")
-        print(f"Top K: {config.top_k}")
-        print(f"Upload dir: {config.upload_dir}")
-        print("="*70)
-        print("API: http://localhost:8000")
-        print("Docs: http://localhost:8000/docs")
-        print("="*70)
-        uvicorn.run(app, host="0.0.0.0", port=8000)
-    else:
-        cli_mode()
+        messages = build_prompt(req.question, chunks)
+        async for token in ask_lmstudio(messages, stream=True):
+            yield f"data: {json.dumps({'type': 'token', 'data': token})}\n\n"
 
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+@app.post("/retrieve")
+async def retrieve_only(req: QueryRequest):
+    chunks = retrieve(req.question, top_k_final=req.top_k)
+    return {
+        "results": [
+            {
+                "id": c["id"],
+                "score": round(c["score"], 4),
+                "metadata": c["metadata"],
+                "text": c["text"],
+            }
+            for c in chunks
+        ]
+    }
 
 if __name__ == "__main__":
-    main()
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)

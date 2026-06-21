@@ -1,21 +1,21 @@
-# Core dependencies / Основные зависимости
-sentence-transformers>=2.2.0
-pypdf>=3.0.0
-chromadb>=0.4.0
-rank-bm25>=0.2.0
-numpy>=1.24.0
+# Core
+fastapi==0.115.5
+uvicorn[standard]==0.32.1
+pydantic==2.10.3
+python-multipart==0.0.20
+httpx==0.28.1
 
-# API & Web
-fastapi>=0.104.0
-uvicorn[standard]>=0.24.0
-python-multipart>=0.0.6
+# RAG Core
+chromadb==0.4.22
+sentence-transformers==3.3.1
+rank-bm25==0.2.2
 
-# Async & HTTP
-aiohttp>=3.8.0
+# PDF Support
+PyPDF2==3.0.1
+
+# Optional - better PDF support
+# pypdf==5.1.0
+# pdfplumber==0.11.4
 
 # Utilities
-tqdm>=4.65.0
-python-dotenv>=1.0.0
-
-# Optional for better performance
-torch>=2.0.0  # for GPU acceleration
+numpy==1.24.3
